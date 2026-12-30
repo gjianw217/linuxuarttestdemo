@@ -1,19 +1,18 @@
 
-/* mcu_sim.c —— 模拟 MCU 发送端（mcu_sim.py 的 C 版）
+/* mcu_sim.c v2 —— 模拟 MCU 发送端（非阻塞版）
  *
- * 帧格式（与接收端 uart_rx_test.c 严格一致）:
+ * 相比 v1 的关键修改:
+ *   1. O_NONBLOCK 打开, write 永不阻塞
+ *   2. 删除 write_all 中的 usleep(500) —— 用短写状态机 + poll(POLLOUT) 限时等待替代,
+ *      poll 超时 = 距下一节拍点的时间, 缓冲区一空立即续写, 不再人为拉大帧间隔
+ *   3. 节拍绝对推进, 落后检测/对齐并统计 late 次数
+ *   4. 实测帧发起间隔 min/avg/max, 验证周期控制精度
+ *   5. -p 支持小数毫秒, -p 0 = 连续压测, -j 可加抖动, -n 可按帧数发送
+ *
+ * 帧格式(与接收端 uart_rx_test.c 一致):
  *   AA 55 | seq(u32 LE) | len(u16 LE) | payload(len 字节) | crc32(u32 LE)
- *   CRC32 = 标准 IEEE 反射算法(0xEDB88320)，覆盖帧内前面全部字节
- *
- * 默认参数: payload=2488B, 周期=40ms  ->  帧长2500B x 25帧/s = 500 Kbps
- *
- * 用法: ./mcu_sim <设备> <波特率> [时长秒] [payload字节] [周期ms]
- *   ./mcu_sim /dev/ttyUSB0 1500000 60          # 500kbps 跑60秒
- *   ./mcu_sim /dev/ttyUSB0 1500000 0           # 一直发, Ctrl+C 停止
- *   ./mcu_sim /dev/ttyUSB0 1500000 60 2488 40  # 显式指定 payload 与周期
  *
  * 编译: gcc -O2 -Wall -o mcu_sim mcu_sim.c
- * 交叉: aarch64-linux-gnu-gcc -O2 -Wall -static -o mcu_sim mcu_sim.c
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,14 +24,17 @@
 #include <unistd.h>
 #include <termios.h>
 #include <time.h>
+#include <poll.h>
+#include <getopt.h>
 #include <sys/ioctl.h>
 
 #define SYNC0      0xAA
 #define SYNC1      0x55
 #define OVERHEAD   12            /* 同步2 + seq4 + len2 + crc4 */
 #define MAX_FRAME  4096
-
-/* ---------------- CRC32（与接收端 uart_rx_test.c 完全一致） ---------------- */
+#define POLL_CAP_MS 100          /* 单次 poll 上限, 保证及时响应退出/统计 */
+static volatile sig_atomic_t g_run = 1;
+/* ---------------- CRC32 ---------------- */
 static uint32_t g_tab[256];
 static void crc32_init(void)
 {
@@ -58,7 +60,38 @@ static int64_t now_ns(void)
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-/* ---------------- 波特率: 标准常数优先, 非标准走 BOTHER ---------------- */
+/* 睡到指定时刻: >200us 部分用 nanosleep, 最后一段自旋保证精度 */
+static void wait_until(int64_t target)
+{
+    while (g_run) {
+        int64_t d = target - now_ns();
+        if (d <= 0) return;
+        if (d > 200000) {                       /* >200us: 睡到剩约100us */
+            int64_t s = d - 100000;
+            struct timespec ts = { s / 1000000000LL, s % 1000000000LL };
+            nanosleep(&ts, NULL);               /* 被信号打断则循环重算 */
+        }
+        /* 剩余 <=200us: 自旋, 精度优先且不至于烧CPU */
+    }
+}
+
+/* ---------------- 抖动随机数 ---------------- */
+static uint64_t rng = 0x9E3779B97F4A7C15ULL;
+static uint64_t xorshift64(void)
+{
+    rng ^= rng << 13;  rng ^= rng >> 7;  rng ^= rng << 17;
+    return rng;
+}
+/* 本次帧间隔 = period ± jitter (均匀分布), 不小于 0 */
+static int64_t next_interval_ns(int64_t period, int64_t jit)
+{
+    if (jit <= 0) return period;
+    int64_t r = (int64_t)(xorshift64() % (uint64_t)(2 * jit + 1)) - jit;
+    int64_t p = period + r;
+    return p > 0 ? p : 0;
+}
+
+/* ---------------- 波特率 ---------------- */
 static speed_t std_speed(int baud, int *found)
 {
     static const struct { int v; speed_t c; } tab[] = {
@@ -74,7 +107,6 @@ static speed_t std_speed(int baud, int *found)
         if (tab[i].v == baud) { *found = 1; return tab[i].c; }
     return 0;
 }
-
 #ifndef BOTHER
 #define BOTHER 0010000
 #endif
@@ -87,18 +119,16 @@ struct termios2 {
     cc_t     c_cc[NCCS];
     speed_t  c_ispeed, c_ospeed;
 };
-
 static int set_baud(int fd, int baud)
 {
     struct termios tio;
     if (tcgetattr(fd, &tio) != 0) return -1;
     cfmakeraw(&tio);
-    tio.c_cflag &= ~CSTOPB;                 /* 1 停止位 */
-    tio.c_cflag &= ~PARENB;                 /* 无校验 */
+    tio.c_cflag &= ~CSTOPB;
+    tio.c_cflag &= ~PARENB;
     tio.c_cflag |= CLOCAL | CREAD;
     tio.c_cc[VMIN]  = 0;
     tio.c_cc[VTIME] = 0;
-
     int found;
     speed_t s = std_speed(baud, &found);
     if (found) {
@@ -106,7 +136,6 @@ static int set_baud(int fd, int baud)
         cfsetospeed(&tio, s);
         return tcsetattr(fd, TCSANOW, &tio);
     }
-    /* 非标准波特率(如 625000): termios2 + BOTHER */
     struct termios2 t2;
     memset(&t2, 0, sizeof(t2));
     t2.c_iflag = IGNBRK | IGNPAR;
@@ -118,129 +147,209 @@ static int set_baud(int fd, int baud)
     return ioctl(fd, TCSETS2, &t2);
 }
 
-/* ---------------- 写满整个帧（处理短写） ---------------- */
-static int write_all(int fd, const uint8_t *buf, size_t len)
+/* ---------------- 组帧 ---------------- */
+static void build_frame(uint8_t *f, uint32_t seq, int payload, size_t total)
 {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
-        if (n > 0) { off += (size_t)n; continue; }
-        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == ENOBUFS)) {
-            usleep(500);
-            continue;
-        }
-        return -1;
-    }
-    return 0;
+    f[0] = SYNC0;  f[1] = SYNC1;
+    f[2] = seq & 0xFF;          f[3] = (seq >> 8)  & 0xFF;
+    f[4] = (seq >> 16) & 0xFF;  f[5] = (seq >> 24) & 0xFF;
+    f[6] = payload & 0xFF;      f[7] = (payload >> 8) & 0xFF;
+    memset(f + 8, (int)(seq & 0xFF), (size_t)payload);
+    uint32_t crc = crc32_buf(f, total - 4);
+    f[total-4] = crc & 0xFF;         f[total-3] = (crc >> 8)  & 0xFF;
+    f[total-2] = (crc >> 16) & 0xFF; f[total-1] = (crc >> 24) & 0xFF;
 }
 
-static volatile sig_atomic_t g_run = 1;
+
 static void on_sig(int s) { (void)s; g_run = 0; }
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) {
-        fprintf(stderr,
-            "用法: %s <设备> <波特率> [时长秒=60] [payload字节=2488] [周期ms=40]\n"
-            "  例: %s /dev/ttyUSB0 1500000 60      # 500kbps, 60秒\n"
-            "      %s /dev/ttyUSB0 1500000 0       # 一直发, Ctrl+C 停止\n",
-            argv[0], argv[0], argv[0]);
-        return 1;
-    }
-    const char *dev       = argv[1];
-    int         baud      = atoi(argv[2]);
-    double      dur       = argc > 3 ? atof(argv[3]) : 60.0;   /* <=0: 无限 */
-    int         payload   = argc > 4 ? atoi(argv[4]) : 2488;
-    double      period_ms = argc > 5 ? atof(argv[5]) : 40.0;
+    const char *dev = NULL;
+    int  baud = 0;
+    double dur_s = 60.0;        /* <=0: 无限 */
+    double period_ms = 40.0;    /* <=0: 连续压测 */
+    double jitter_ms = 0.0;
+    int  payload = 2488;
+    uint64_t max_frames = 0;    /* 0: 不限 */
 
-    if (baud <= 0 || payload <= 0 || payload > MAX_FRAME - OVERHEAD || period_ms <= 0) {
-        fprintf(stderr, "参数非法\n");
+    int opt;
+    while ((opt = getopt(argc, argv, "d:b:t:p:j:s:n:h")) != -1) {
+        switch (opt) {
+        case 'd': dev = optarg; break;
+        case 'b': baud = atoi(optarg); break;
+        case 't': dur_s = atof(optarg); break;
+        case 'p': period_ms = atof(optarg); break;
+        case 'j': jitter_ms = atof(optarg); break;
+        case 's': payload = atoi(optarg); break;
+        case 'n': max_frames = strtoull(optarg, NULL, 0); break;
+        default:
+            fprintf(stderr,
+                "用法: %s -d <设备> -b <波特率> [选项]\n"
+                "  -d <dev>    串口设备 (必选)\n"
+                "  -b <baud>   波特率 (必选)\n"
+                "  -t <sec>    发送时长秒, 0=无限, 默认60 (Ctrl+C 停止)\n"
+                "  -p <ms>     帧间隔周期ms, 支持小数, 默认40; 0=连续压测\n"
+                "  -j <ms>     周期抖动 ±ms (均匀分布), 默认0\n"
+                "  -s <bytes>  payload字节数, 默认2488 (帧总长2500)\n"
+                "  -n <frames> 发送指定帧数后退出, 0=不限\n"
+                "例: %s -d /dev/ttyUSB0 -b 1500000            # 500kbps 跑60s\n"
+                "    %s -d /dev/ttyUSB0 -b 1500000 -p 0.5     # 0.5ms 周期\n"
+                "    %s -d /dev/ttyUSB0 -b 1500000 -p 0       # 连续压满线路\n",
+                argv[0], argv[0], argv[0], argv[0]);
+            return 1;
+        }
+    }
+    if (!dev || baud <= 0 || payload <= 0 || payload > MAX_FRAME - OVERHEAD) {
+        fprintf(stderr, "参数非法: 需要 -d 设备 -b 波特率, 且 0 < payload <= %d\n",
+                MAX_FRAME - OVERHEAD);
         return 1;
     }
+
     const size_t  total     = (size_t)OVERHEAD + payload;
-    const int64_t period_ns = (int64_t)(period_ms * 1e6);
+    const int64_t period_ns = period_ms > 0 ? (int64_t)(period_ms * 1e6) : 0;
+    const int64_t jitter_ns = (jitter_ms > 0 && period_ns > 0)
+                            ? (int64_t)(jitter_ms * 1e6) : 0;
+    const int64_t dur_ns    = dur_s > 0 ? (int64_t)(dur_s * 1e9) : 0;
+
+    /* 线路容量检查: 8N1 每字节10bit */
+    const int64_t min_period_ns = (int64_t)total * 10LL * 1000000000LL / baud;
+    if (period_ns > 0 && period_ns < min_period_ns)
+        fprintf(stderr, "警告: 目标速率(%.0f kbps)超过线路容量(%d kbps), "
+                        "实际将按线路速率连续发送\n",
+                total * 8.0 / ((double)period_ns / 1e9) / 1000.0,
+                baud / 10);
 
     crc32_init();
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+    setvbuf(stdout, NULL, _IOLBF, 0);
 
-    int fd = open(dev, O_WRONLY | O_NOCTTY);    /* 阻塞写: 内核缓冲满时自然限速 */
+    int fd = open(dev, O_WRONLY | O_NOCTTY | O_NONBLOCK);   /* 非阻塞! */
     if (fd < 0) { perror(dev); return 1; }
     if (set_baud(fd, baud) != 0) { perror("set_baud"); close(fd); return 1; }
     tcflush(fd, TCOFLUSH);
 
-    char durb[32];
-    if (dur > 0) snprintf(durb, sizeof durb, "%.0f s", dur);
-    else         snprintf(durb, sizeof durb, "无限");
+    printf("发送: %s @ %d bps | 帧长=%zu B(payload=%d) | 线路容量=%d kbps\n",
+           dev, baud, total, payload, baud / 10);
+    if (period_ns > 0)
+        printf("节拍: 周期=%.3f ms (抖动±%.3f ms) | 目标速率=%.1f kbps | 时长=%s\n",
+               period_ms, jitter_ms, total * 8.0 / (period_ms / 1000.0) / 1000.0,
+               dur_ns > 0 ? "限时" : "无限");
+    else
+        printf("节拍: 连续压测(无间隔) | 时长=%s\n", dur_ns > 0 ? "限时" : "无限");
 
     uint8_t  f[MAX_FRAME];
-    uint32_t seq   = 0;
-    uint64_t sent  = 0, werr = 0, bytes = 0;
+    uint32_t seq = 0;
+    uint64_t sent = 0, bytes = 0, werr = 0, dropped = 0, late = 0;
+    size_t   f_len = 0, f_off = 0;
+    int      have_frame = 0, cons_err = 0;
 
-    int64_t t0 = now_ns();
-    int64_t tnext = t0, t_rep = t0;
+    int64_t t0 = now_ns(), tnext = t0, t_rep = t0, last_start = 0;
     uint64_t rep_sent = 0, rep_bytes = 0;
-
-    printf("发送: %s @ %d bps | 帧长=%zu B(payload=%d) | 周期=%.1f ms | 目标=%.1f kbps | 时长=%s\n",
-           dev, baud, total, payload, period_ms,
-           total * 8.0 / (period_ms / 1000.0) / 1000.0, durb);
+    int64_t iv_min = INT64_MAX, iv_max = 0, iv_sum = 0;
+    uint64_t iv_cnt = 0;
+    const int64_t tol_ns = period_ns > 0
+        ? (period_ns / 4 < 100000 ? 100000 :
+          (period_ns / 4 > 2000000 ? 2000000 : period_ns / 4)) : 0;
 
     while (g_run) {
-        if (dur > 0 && (now_ns() - t0) >= (int64_t)(dur * 1e9)) break;
-
-        /* ---- 组帧 ---- */
-        f[0] = SYNC0; f[1] = SYNC1;
-        f[2] = seq & 0xFF;          f[3] = (seq >> 8)  & 0xFF;
-        f[4] = (seq >> 16) & 0xFF;  f[5] = (seq >> 24) & 0xFF;
-        f[6] = payload & 0xFF;      f[7] = (payload >> 8) & 0xFF;
-        memset(f + 8, (int)(seq & 0xFF), (size_t)payload);
-        uint32_t crc = crc32_buf(f, total - 4);
-        f[total-4] = crc & 0xFF;         f[total-3] = (crc >> 8)  & 0xFF;
-        f[total-2] = (crc >> 16) & 0xFF; f[total-1] = (crc >> 24) & 0xFF;
-
-        if (write_all(fd, f, total) == 0) {
-            sent++;  bytes += total;  seq++;
-        } else {
-            werr++;
-            if (werr < 5 || werr % 100 == 0)
-                fprintf(stderr, "write错误: %s (累计%llu)\n",
-                        strerror(errno), (unsigned long long)werr);
-        }
-
-        /* ---- 每秒统计 ---- */
         int64_t t = now_ns();
+        if (dur_ns > 0 && t - t0 >= dur_ns) break;
+        if (max_frames && sent >= max_frames) break;
+
+        /* ---- 秒级统计 ---- */
         if (t - t_rep >= 1000000000LL) {
             double el = (t - t_rep) / 1e9;
-            printf("[%6.1fs] sent=%llu (%.1f帧/s) 速率=%.1f kbps (累计 %llu 帧 / %llu B)\n",
+            printf("[%6.1fs] sent=%llu (%.1f帧/s) 速率=%.1f kbps | 落后=%llu 错误=%llu\n",
                    (double)(t - t0) / 1e9,
-                   (unsigned long long)(sent - rep_sent), (double)(sent - rep_sent) / el,
+                   (unsigned long long)(sent - rep_sent),
+                   (double)(sent - rep_sent) / el,
                    (double)(bytes - rep_bytes) * 8.0 / el / 1000.0,
-                   (unsigned long long)sent, (unsigned long long)bytes);
+                   (unsigned long long)late, (unsigned long long)werr);
             rep_sent = sent;  rep_bytes = bytes;  t_rep = t;
         }
 
-        /* ---- 绝对节拍(不累积误差), 落后则重新对齐 ---- */
-        tnext += period_ns;
-        int64_t d = tnext - now_ns();
-        if (d > 0) {
-            struct timespec ts = { d / 1000000000LL, d % 1000000000LL };
-            while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
-                if (!g_run) break;
-        } else {
-            tnext = now_ns();               /* 落后了: 重新对齐, 防止突发追赶 */
+        /* ---- 1) 非阻塞推进在途帧(短写续传, 无usleep) ---- */
+        if (have_frame && f_off < f_len) {
+            ssize_t n = write(fd, f + f_off, f_len - f_off);
+            if (n > 0) {
+                f_off += (size_t)n;
+                cons_err = 0;
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK
+                            && errno != EINTR) {
+                werr++;  dropped++;  cons_err++;
+                if (cons_err <= 5 || cons_err % 200 == 0)
+                    fprintf(stderr, "write错误: %s\n", strerror(errno));
+                f_off = f_len;                  /* 放弃该帧剩余部分 */
+                have_frame = 0;
+                if (cons_err > 100) { fprintf(stderr, "连续错误过多, 退出\n"); break; }
+            }
+//			printf("[sent=-------%d----------\n",n);
+            /* n<0 且 EAGAIN/EINTR, 或 n==0: 不处理, 走下方 poll 等待 */
+            if (have_frame && f_off >= f_len) {
+                sent++;  bytes += f_len;  seq++;
+                have_frame = 0;
+            }
         }
+
+        /* ---- 2) 无在途帧: 到点装载新帧(节拍在此, 不在write里) ---- */
+        if (!have_frame) {
+            if (period_ns > 0) {
+                int64_t now = now_ns();
+                if (now < tnext) {
+                    wait_until(tnext);
+                    now = now_ns();
+                } else if (now - tnext > tol_ns) {
+                    late++;                     /* 已过节拍点: 落后 */
+                }
+                int64_t s = now_ns();           /* 本帧实际发起时刻 */
+                if (last_start) {
+                    int64_t iv = s - last_start;
+                    if (iv < iv_min) iv_min = iv;
+                    if (iv > iv_max) iv_max = iv;
+                    iv_sum += iv;  iv_cnt++;
+                }
+                last_start = s;
+                tnext += next_interval_ns(period_ns, jitter_ns);
+                if (tnext < now_ns()) tnext = now_ns();   /* 落后则对齐 */
+            }
+            build_frame(f, seq, payload, total);
+            f_len = total;  f_off = 0;  have_frame = 1;
+            continue;                           /* 立即尝试写 */
+        }
+
+        /* ---- 3) 在途帧被EAGAIN卡住: 限时等POLLOUT ----
+         * 超时=距下一节拍点(封顶POLL_CAP_MS): 缓冲一空立即续写,
+         * 既不空转烧CPU, 也不注入人为延迟 */
+        int tms;
+        if (period_ns > 0) {
+            int64_t to_slot = tnext - now_ns();
+            tms = to_slot > 0 ? (int)(to_slot / 1000000LL) + 1 : 1;
+            if (tms > POLL_CAP_MS) tms = POLL_CAP_MS;
+        } else {
+            tms = 20;                           /* 连续模式: 短轮询 */
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        poll(&pfd, 1, tms);
     }
 
-    (void)tcdrain(fd);
+    if (tcdrain(fd) != 0) { /* 尽力把内核缓冲推上线路, 失败不影响统计 */ }
     double el = (now_ns() - t0) / 1e9;
-    printf("\n== 汇总 == 时长%.1fs | 发送 %llu 帧 / %llu 字节 | 平均 %.1f kbps | "
-           "实际周期 %.2f ms | write错误 %llu\n",
+    printf("\n== 汇总 == 时长%.1fs | 发送 %llu 帧 / %llu 字节 | 平均 %.1f kbps\n",
            el, (unsigned long long)sent, (unsigned long long)bytes,
-           bytes * 8.0 / el / 1000.0,
-           el * 1000.0 / (sent ? (double)sent : 1.0),
-           (unsigned long long)werr);
+           bytes * 8.0 / el / 1000.0);
+    if (iv_cnt)
+        printf("帧发起间隔: 目标%.3f ms | 实际 min=%.3f avg=%.3f max=%.3f ms (n=%llu)\n",
+               period_ms,
+               iv_min / 1e6, (double)iv_sum / iv_cnt / 1e6, iv_max / 1e6,
+               (unsigned long long)iv_cnt);
+    printf("落后节拍次数=%llu | write错误=%llu | 因此丢弃帧=%llu | 计丢包率分母=%llu帧\n",
+           (unsigned long long)late, (unsigned long long)werr,
+           (unsigned long long)dropped, (unsigned long long)(sent + dropped));
     close(fd);
     return 0;
 }
+
 
 
