@@ -1,14 +1,13 @@
 
-/* uart_rx_test.c v2 —— RK3568 串口接收 / 找帧 / CRC校验 / 丢包与read统计
+/* uart_rx_test.c v3 —— RK3568 串口接收 / 找帧 / CRC校验 / 丢包与read统计
  *
- * v2 修改(相对 v1):
- *   1. read 处打印本次读到的字节数: 默认采样(前20次+每500次), -v 全量
- *   2. poll 后循环 read 排空缓冲; 统计 read 调用次数/累计字节/单次min-avg-max
- *   3. 结束汇总输出 read 统计; 增加 SIGTERM 处理
- *   4. [bug修复] 波特率设置改为 标准常数表 + termios2/BOTHER 兜底
- *      (v1 直接 cfsetspeed(1500000): 数值不等于B1500000常数, Linux下会失败)
+ * v3 修改(相对 v2):
+ *   1. 参数解析改用 getopt: -d 设备, -b 波特率, -t 时长, -v 打印控制
+ *   2. -v 打印等级: 无=静默, -v=采样, -vv=全量
+ *   3. 增加 -h 帮助信息
  *
- * 用法: ./uart_rx_test <设备> [波特率=1500000] [时长秒=60] [-v]
+ * 用法: ./uart_rx_test -d <设备> [-b 波特率] [-t 时长秒] [-v|-vv] [-h]
+ * 示例: ./uart_rx_test -d /dev/ttyS9 -b 1500000 -t 30 -vv
  * 编译: gcc -O2 -Wall -o uart_rx_test uart_rx_test.c
  */
 #include <stdio.h>
@@ -22,6 +21,7 @@
 #include <poll.h>
 #include <termios.h>
 #include <time.h>
+#include <getopt.h>
 #include <sys/ioctl.h>
 
 #define MAX_FRAME    4096
@@ -129,20 +129,48 @@ static int set_baud(int fd, int baud)
 
 enum { ST_SYNC0, ST_SYNC1, ST_HEAD, ST_BODY };
 
+static void usage(const char *prog)
+{
+    fprintf(stderr,
+        "用法: %s -d <设备> [选项]\n"
+        "\n"
+        "选项:\n"
+        "  -d <设备>     串口设备路径 (必需, 如 /dev/ttyS9)\n"
+        "  -b <波特率>   波特率, 默认 1500000\n"
+        "  -t <时长秒>   接收时长(秒), 默认 60\n"
+        "  -v            采样打印(前20次+每500次read)\n"
+        "  -vv           全量打印每次read\n"
+        "  -h            显示帮助\n"
+        "\n"
+        "示例:\n"
+        "  %s -d /dev/ttyS9 -t 30 -v\n"
+        "  %s -d /dev/ttyS3 -b 921600 -t 10 -vv\n",
+        prog, prog, prog);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        fprintf(stderr,
-            "用法: %s <设备> [波特率=1500000] [时长秒=60] [-v]\n"
-            "  -v: 全量打印每次read返回值(默认采样: 前20次+每500次)\n", argv[0]);
+    const char *dev  = NULL;
+    int   baud       = 1500000;
+    double dur       = 60;
+    int   verbosity  = 0;  /* 0=静默, 1=采样, 2=全量 */
+    int opt;
+
+    while ((opt = getopt(argc, argv, "d:b:t:vvh")) != -1) {
+        switch (opt) {
+        case 'd': dev  = optarg;        break;
+        case 'b': baud = atoi(optarg);  break;
+        case 't': dur  = atof(optarg);  break;
+        case 'v': verbosity++;          break;
+        case 'h': usage(argv[0]); return 0;
+        default:  usage(argv[0]); return 1;
+        }
+    }
+    if (!dev) {
+        fprintf(stderr, "错误: 必须通过 -d 指定串口设备\n\n");
+        usage(argv[0]);
         return 1;
     }
-    const char *dev = argv[1];
-    int   baud = argc > 2 ? atoi(argv[2]) : 1500000;
-    double dur = argc > 3 ? atof(argv[3]) : 60;
-    int  verbose = 0;
-    for (int i = 4; i < argc; i++)
-        if (!strcmp(argv[i], "-v")) verbose = 1;
 
     int fd = open(dev, O_RDONLY | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) { perror(dev); return 1; }
@@ -179,7 +207,7 @@ int main(int argc, char **argv)
                 r_cnt++;  r_sum += n;
                 if (n < r_min) r_min = n;
                 if (n > r_max) r_max = n;
-                if (verbose || r_cnt <= 20 || r_cnt % SAMPLE_EVERY == 0)
+                if (verbosity >= 2 || (verbosity == 1 && (r_cnt <= 20 || r_cnt % SAMPLE_EVERY == 0)))
                     printf("[r#%llu] read返回 %zd 字节 (累计 %llu B)\n",
                            (unsigned long long)r_cnt, n, (unsigned long long)r_sum);
                 bytes += (uint64_t)n;
@@ -225,12 +253,12 @@ int main(int argc, char **argv)
                                  if (d > 1)
 				{
 				    lost += d-1;
-				    printf("丢帧last_seq=%u seq=%u \n",last_seq,seq);
+				    if (verbosity >= 1) printf("丢帧last_seq=%u seq=%u \n",last_seq,seq);
 				}
 				else if (d==0)
 				{
 				    dup++;
-				    printf("相同帧last_seq=%u seq=%u \n",last_seq,seq);
+				    if (verbosity >= 1) printf("相同帧last_seq=%u seq=%u \n",last_seq,seq);
 				}
                             }
                             last_seq = seq;  has_seq = 1;  ok++;
@@ -248,7 +276,7 @@ int main(int argc, char **argv)
 
         /* ---- 5秒报告 ---- */
         double t = now_s();
-        if (t - t_rep >= 5) {
+        if (t - t_rep >= 5 && verbosity >= 1) {
             double c = cpu_time_s();
             printf("[t=%6.1fs] 吞吐%7.1f KB/s | ok=%llu lost=%llu dup=%llu crcErr=%llu | 进程CPU %.2f%%\n",
                    t - t0, (bytes - rep_bytes) / 1024.0 / (t - t_rep),
@@ -256,6 +284,8 @@ int main(int argc, char **argv)
                    (unsigned long long)dup, (unsigned long long)crc_err,
                    100.0 * (c - rep_cpu) / (t - t_rep));
             rep_bytes = bytes;  rep_cpu = c;  t_rep = t;
+        } else if (t - t_rep >= 5) {
+            rep_bytes = bytes;  rep_cpu = cpu_time_s();  t_rep = t;
         }
     }
 
