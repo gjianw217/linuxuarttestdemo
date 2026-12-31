@@ -176,9 +176,10 @@ int main(int argc, char **argv)
     double dur_s = 60.0, period_ms = 40.0, jitter_ms = 0.0;
     int  payload = 2488, verbose = 0;
     uint64_t max_frames = 0;
+    long xseq = -1;             /* >=0: 该序号帧的CRC故意置错, 用于制造错误帧 */
 
     int opt;
-    while ((opt = getopt(argc, argv, "d:b:t:p:j:s:n:hv")) != -1) {
+    while ((opt = getopt(argc, argv, "d:b:t:p:j:s:n:x:hv")) != -1) {
         switch (opt) {
         case 'd': dev = optarg; break;
         case 'b': baud = atoi(optarg); break;
@@ -188,6 +189,7 @@ int main(int argc, char **argv)
         case 's': payload = atoi(optarg); break;
         case 'n': max_frames = strtoull(optarg, NULL, 0); break;
         case 'v': verbose = 1; break;
+        case 'x': xseq = atol(optarg); break;
         default:
             fprintf(stderr,
                 "用法: %s -d <设备> -b <波特率> [选项]\n"
@@ -198,8 +200,10 @@ int main(int argc, char **argv)
                 "  -j <ms>     周期抖动±ms(均匀分布), 默认0\n"
                 "  -s <bytes>  payload字节数, 默认2488(帧总长2500)\n"
                 "  -n <frames> 发指定帧数后退出, 0=不限\n"
+                "  -x <seq>    把该序号帧的CRC故意置错, 制造1个错误帧 (默认-1=关闭)\n"
                 "  -v          全量打印每次write返回值(默认采样: 前20+每500+短写/错误)\n"
                 "例: %s -d /dev/ttyUSB0 -b 1500000            # 500kbps 60s\n"
+                "    %s -d /dev/ttyUSB0 -b 1500000 -p 0.5     # 0.5ms 周期\n"
                 "    %s -d /dev/ttyUSB0 -b 1500000 -p 0       # 连续压满线路\n",
                 argv[0], argv[0], argv[0]);
             return 1;
@@ -242,6 +246,9 @@ int main(int argc, char **argv)
                dur_ns > 0 ? "限时" : "无限");
     else
         printf("节拍: 连续压测 | 时长=%s\n", dur_ns > 0 ? "限时" : "无限");
+
+    if (xseq >= 0)
+        printf("注入: seq=%ld 那一帧的CRC将故意置错\n", xseq);
 
     uint8_t  f[MAX_FRAME];
     uint32_t seq = 0;
@@ -303,6 +310,7 @@ int main(int argc, char **argv)
                 if (tnext < now_ns()) tnext = now_ns();
             }
             build_frame(f, seq, payload, total);
+            if ((long)seq == xseq) f[total-4] ^= 0xFF;   /* 破坏CRC低位, 造一个错误帧 */
             f_len = total;  f_off = 0;  have_frame = 1;
         }
 

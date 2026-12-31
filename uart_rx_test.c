@@ -222,8 +222,16 @@ int main(int argc, char **argv)
                                          | (fbuf[4] << 16) | ((uint32_t)fbuf[5] << 24);
                             if (has_seq) {
                                 uint32_t d = seq - last_seq;   /* u32回绕天然安全 */
-                                if (d > 1) lost += d - 1;
-                                else if (d == 0) dup++;
+                                 if (d > 1)
+				{
+				    lost += d-1;
+				    printf("丢帧last_seq=%u seq=%u \n",last_seq,seq);
+				}
+				else if (d==0)
+				{
+				    dup++;
+				    printf("相同帧last_seq=%u seq=%u \n",last_seq,seq);
+				}
                             }
                             last_seq = seq;  has_seq = 1;  ok++;
                         }
